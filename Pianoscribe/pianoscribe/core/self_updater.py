@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..update_handoff import arm_update
+
 import hashlib
 import json
 import os
@@ -182,6 +184,7 @@ class PreparedUpdateInstall:
     requires_elevation: bool = False
     setup_sha256: str = ""
     setup_size: int = 0
+    notes: tuple[str, ...] = ()
 
 
 class SelfUpdater:
@@ -315,8 +318,8 @@ class SelfUpdater:
                 progress_callback=progress_callback,
             )
             _ensure_not_stopped(stop_event)
-            self._emit_progress(progress_callback, 96.0, "Verifying update package...")
-            self._emit_progress(progress_callback, 98.0, "Ready to install update.")
+            self._emit_progress(progress_callback, 100, "Verifying update package...")
+            self._emit_progress(progress_callback, 100, "Ready to install update.")
         except Exception:
             self._remove_tree(target_root)
             raise
@@ -327,6 +330,7 @@ class SelfUpdater:
             requires_elevation=(mode_arg == "/ALLUSERS"),
             setup_sha256=check_data.setup_sha256,
             setup_size=check_data.setup_size,
+            notes=tuple(check_data.notes),
         )
 
     def launch_prepared_update(
@@ -353,10 +357,11 @@ class SelfUpdater:
             _ensure_not_stopped(stop_event)
             if before_commit is not None:
                 before_commit()
-            self._launch_installer(
-                prepared.setup_path,
-                restart_after_update=bool(restart_after_update),
-            )
+            arm_update(setup_path=prepared.setup_path, sha256=prepared.setup_sha256,
+                       size=prepared.setup_size, version=prepared.latest_version,
+                       current_version=self._app_version, notes=prepared.notes,
+                       install_dir=self._install_dir, mode=self._installer_mode_arg(),
+                       restart=restart_after_update, staging_root=prepared.staging_root)
         except Exception:
             self.discard_prepared_update(prepared)
             raise
@@ -605,8 +610,8 @@ class SelfUpdater:
                                     fraction = max(0.0, min(1.0, downloaded / float(expected_byte_count)))
                                     self._emit_progress(
                                         progress_callback,
-                                        max(1.0, min(92.0, round(fraction * 92.0, 1))),
-                                        f"Downloading update... {int(round(fraction * 100.0))}%",
+                                        max(1.0, min(100.0, round(fraction * 100.0, 1))),
+                                        "Downloading update...",
                                     )
                     _ensure_not_stopped(stop_event)
                     actual_size = tmp_path.stat().st_size
@@ -618,7 +623,7 @@ class SelfUpdater:
                     if actual_sha256.lower() != sha256.lower():
                         raise _UpdateValidationError("SHA256 verification failed for downloaded setup installer.")
                     os.replace(tmp_path, destination)
-                    self._emit_progress(progress_callback, 94.0, "Download complete.")
+                    self._emit_progress(progress_callback, 100, "Download complete.")
                     return
                 except InterruptedError:
                     try:
@@ -656,67 +661,7 @@ class SelfUpdater:
             raise RuntimeError(f"Update download failed: {last_error}")
         raise RuntimeError("Update download failed.")
 
-    def _launch_installer(self, setup_path: Path, *, restart_after_update: bool) -> None:
-        if not setup_path.exists():
-            raise RuntimeError("Downloaded setup installer was not found.")
-        mode_arg = self._installer_mode_arg()
-        installer_args = [
-            "/VERYSILENT",
-            "/SP-",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-            "/FORCECLOSEAPPLICATIONS",
-            mode_arg,
-            f"/DIR={str(self._install_dir)}",
-        ]
-        if not restart_after_update:
-            installer_args.append("/SKIPLAUNCH")
-        if mode_arg == "/ALLUSERS":
-            self._launch_installer_elevated(setup_path, installer_args)
-            return
 
-        args = [str(setup_path), *installer_args]
-        creationflags = 0
-        creationflags |= int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        creationflags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
-        try:
-            subprocess.Popen(args, close_fds=True, creationflags=creationflags)
-        except Exception as exc:
-            raise RuntimeError(f"Unable to launch setup installer. {exc}") from exc
-
-    def _launch_installer_elevated(self, setup_path: Path, installer_args: list[str]) -> None:
-        try:
-            import ctypes
-        except Exception as exc:
-            raise RuntimeError(
-                "Unable to request administrator privileges for all-users update."
-            ) from exc
-
-        arg_line = subprocess.list2cmdline(installer_args)
-        operation = "runas"
-        show_normal = 1
-        try:
-            result = int(
-                ctypes.windll.shell32.ShellExecuteW(
-                    None,
-                    operation,
-                    str(setup_path),
-                    arg_line,
-                    str(setup_path.parent),
-                    show_normal,
-                )
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                "Unable to request administrator privileges for all-users update."
-            ) from exc
-        if result <= 32:
-            if result in {5, 1223}:
-                raise RuntimeError(
-                    "Administrator permission was denied. Update canceled for all-users installation."
-                )
-            raise RuntimeError(f"Failed to start elevated installer (ShellExecuteW code {result}).")
 
     def _installer_mode_arg(self) -> str:
         registry_mode = self._installer_mode_arg_from_registry()

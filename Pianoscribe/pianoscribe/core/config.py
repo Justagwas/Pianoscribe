@@ -3,7 +3,7 @@ from pathlib import Path
 
 APP_NAME = 'Pianoscribe'
 APP_SHORT_NAME = 'Pianoscribe'
-APP_VERSION = '3.1.0'
+APP_VERSION = '3.1.1'
 APP_RESTART_EXIT_CODE = 75
 OFFICIAL_PAGE_URL = 'https://www.justagwas.com/projects/pianoscribe/download'
 DONATE_PAGE_URL = 'https://www.justagwas.com/donate'

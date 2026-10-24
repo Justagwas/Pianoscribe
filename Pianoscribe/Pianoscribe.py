@@ -67,13 +67,25 @@ class SingleInstanceGuard:
 
 
 def _build_loading_splash():
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QRect, Qt
     from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPixmap
     from PySide6.QtWidgets import QSplashScreen
 
     class LoadingSplash(QSplashScreen):
         def mousePressEvent(self, event) -> None:
             event.ignore()
+
+        def drawContents(self, painter) -> None:
+            painter.setPen(QColor('#B7B7BC'))
+            painter.setFont(self.font())
+            margin = max(14, round(24 * dpi_scale))
+            status_top = round(103 * dpi_scale)
+            painter.drawText(
+                QRect(margin, status_top, self.width() - 2 * margin,
+                      self.height() - status_top - round(16 * dpi_scale)),
+                Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                self.message(),
+            )
 
     screen = QGuiApplication.primaryScreen()
     dpi_scale = 1.0
@@ -110,18 +122,11 @@ def _build_loading_splash():
     title_font = QFont('Segoe UI')
     title_font.setBold(True)
     title_font.setPointSizeF(max(11.0, 16.0 * dpi_scale))
-    subtitle_font = QFont('Segoe UI')
-    subtitle_font.setWeight(QFont.DemiBold)
-    subtitle_font.setPointSizeF(max(8.0, 10.0 * dpi_scale))
     painter.setFont(title_font)
     painter.setPen(QColor('#F4F4F5'))
     x_margin = max(14, int(round(24 * dpi_scale)))
     title_y = max(40, int(round(78 * dpi_scale)))
-    subtitle_y = max(58, int(round(108 * dpi_scale)))
     painter.drawText(x_margin, title_y, 'Pianoscribe is loading')
-    painter.setFont(subtitle_font)
-    painter.setPen(QColor('#B7B7BC'))
-    painter.drawText(x_margin, subtitle_y, 'Initializing components...')
     painter.end()
     splash = LoadingSplash(pixmap, Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
     message_font = QFont('Segoe UI')
@@ -151,7 +156,7 @@ def _initialize_startup(app, splash, *, splash_shown_at: float):
 
     def add_status(message: str) -> None:
         with status_lock:
-            pending_statuses.append(str(message))
+            pending_statuses[:] = [str(message)]
 
     def initialize_components() -> None:
         try:
@@ -207,26 +212,22 @@ def _initialize_startup(app, splash, *, splash_shown_at: float):
     message_color = QColor('#B7B7BC')
     while True:
         now = time.monotonic()
+        finished = not worker.is_alive()
         status_message = ''
-        if now >= next_status_at:
+        if finished or now >= next_status_at:
             with status_lock:
                 if pending_statuses:
-                    status_message = pending_statuses.pop(0)
+                    status_message = pending_statuses[-1]
+                    pending_statuses.clear()
         if status_message:
             splash.showMessage(
                 status_message,
                 Qt.AlignBottom | Qt.AlignHCenter,
                 message_color,
             )
-            next_status_at = now + 0.38
+            next_status_at = now + 0.1
         app.processEvents()
-        with status_lock:
-            statuses_waiting = bool(pending_statuses)
-        if (
-            not worker.is_alive()
-            and not statuses_waiting
-            and (now - splash_shown_at) >= 2.0
-        ):
+        if finished:
             break
         time.sleep(0.02)
     worker.join()
@@ -248,7 +249,7 @@ def _initialize_startup(app, splash, *, splash_shown_at: float):
         app.processEvents()
         save_config(config)
     splash.showMessage(
-        'Setup complete. Loading Pianoscribe...',
+        'Opening Pianoscribe...',
         Qt.AlignBottom | Qt.AlignHCenter,
         message_color,
     )
@@ -299,11 +300,16 @@ def _run_gui() -> int:
             QMessageBox.critical(None, APP_NAME, str(exc))
             return 1
         controller.run()
+        from PySide6.QtCore import QTimer
+        from pianoscribe.ui.update_dialog import show_update_completion
+        QTimer.singleShot(0, controller.window, lambda: show_update_completion(controller.window))
         splash.finish(controller.window)
         return app.exec()
     finally:
         splash.close()
         guard.release()
+        from pianoscribe.update_handoff import commit_pending_update
+        commit_pending_update()
 
 
 def main() -> int:

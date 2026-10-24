@@ -349,7 +349,7 @@ class MainWindow(QMainWindow):
         self.setCursor(Qt.ArrowCursor)
         self.unsetCursor()
         self.refresh_cursor_state()
-        QTimer.singleShot(0, self._restore_cursor_state_after_modal_deferred)
+        QTimer.singleShot(0, self, self._restore_cursor_state_after_modal_deferred)
 
     @staticmethod
     def _clear_override_cursors() -> None:

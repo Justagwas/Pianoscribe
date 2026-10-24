@@ -1,13 +1,15 @@
 from __future__ import annotations
+
 import os
 import sys
 import threading
 import webbrowser
+from .ui.update_dialog import get_update_dialog, ask_update_install_preference, ask_update_handoff, show_update_failure, show_update_notice
 from pianoscribe.core.config import DONATE_PAGE_URL
 from pathlib import Path
 from PySide6.QtCore import QByteArray, QEvent, QObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QProgressDialog, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 from pianoscribe.core import conversion_service, cuda_dependency_service, gpu_runtime_service, model_service, resource_service, runtime_pack_service, runtime_service
 from pianoscribe.core.config_service import AppConfig, default_config, load_config, save_config
 from pianoscribe.core.config import APP_RESTART_EXIT_CODE, CUDA_DOWNLOAD_URL, ENGINE_UNIFORM_VELOCITY_DEFAULT, ENGINE_UNIFORM_VELOCITY_MAX, ENGINE_UNIFORM_VELOCITY_MIN, OFFICIAL_PAGE_URL, SUPPORTED_AUDIO_FILTER
@@ -135,8 +137,9 @@ class AppController(QObject):
         self._update_install_thread: QThread | None = None
         self._update_install_worker: UpdateInstallWorker | None = None
         self._update_install_fallback_url = ''
-        self._update_progress_dialog: QProgressDialog | None = None
+        self._update_progress_dialog: QDialog | None = None
         self.window = MainWindow(theme=get_theme(self.config.theme_mode), icon_path=icon_path(), theme_mode=self.config.theme_mode, ui_scale_percent=self.config.ui_scale_percent)
+        self.window._update_install_gate = lambda: "Finish the current task before installing the update." if any((self.model_download_in_progress, self.runtime_pack_download_in_progress, self.cudnn_install_in_progress, self.transcription_in_progress, self._gpu_validation_in_progress)) else ""
         self.window.set_close_handler(self._handle_close_request)
         self._restore_window_geometry()
         self._refresh_settings_values()
@@ -976,21 +979,6 @@ class AppController(QObject):
         self._apply_windows_titlebar_theme(widget)
         self._apply_dialog_cursors(widget)
 
-    def _apply_update_checkbox_styles(self, dialog: QWidget) -> None:
-        theme = self.window.theme
-        styles: list[SquareCheckBoxStyle] = []
-        for checkbox in dialog.findChildren(QCheckBox):
-            style = SquareCheckBoxStyle(
-                border_color=theme.border,
-                fill_color=theme.accent,
-                check_color=theme.text_primary,
-                size=20,
-                radius=4,
-                parent=checkbox,
-            )
-            checkbox.setStyle(style)
-            styles.append(style)
-        dialog._update_checkbox_styles = styles
 
     @staticmethod
     def _is_pointer_control(widget: object) -> bool:
@@ -1038,140 +1026,11 @@ class AppController(QObject):
     def _ask_question(self, title: str, text: str, *, default_button: QMessageBox.StandardButton=QMessageBox.NoButton) -> QMessageBox.StandardButton:
         return self._dialogs.ask_question(title, text, default_button=default_button)
 
-    def _ask_update_install_preference(
-        self,
-        *,
-        latest_version: str,
-        details_text: str = '',
-        install_supported: bool = True,
-    ) -> tuple[bool, bool]:
-        dialog = QDialog(self.window)
-        dialog.setModal(True)
-        dialog.setWindowTitle('Update available')
-        icon_obj = self.window.windowIcon()
-        if not icon_obj.isNull():
-            dialog.setWindowIcon(icon_obj)
-        self._apply_dialog_theme(dialog)
+    def _ask_update_install_preference(self, *, latest_version: str, details_text: str = "", install_supported: bool = True) -> tuple[bool, bool]:
+        return ask_update_install_preference(self.window, latest_version=latest_version, details_text=details_text, install_supported=install_supported)
 
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
-
-        title = QLabel(f'Version {str(latest_version or "latest")} is available.', dialog)
-        title.setStyleSheet('font: 700 9pt "Segoe UI";')
-        layout.addWidget(title)
-
-        auto_install_checkbox = QCheckBox('Install update automatically', dialog)
-        auto_install_checkbox.setChecked(bool(install_supported))
-        auto_install_checkbox.setEnabled(bool(install_supported))
-        layout.addWidget(auto_install_checkbox)
-
-        mode_hint = QLabel('', dialog)
-        mode_hint.setWordWrap(True)
-        mode_hint.setStyleSheet('font: 600 8pt "Segoe UI";')
-
-        def _refresh_hint() -> None:
-            if auto_install_checkbox.isEnabled() and auto_install_checkbox.isChecked():
-                mode_hint.setText('Pianoscribe will download, verify, install the update, and relaunch automatically.')
-            elif auto_install_checkbox.isEnabled():
-                mode_hint.setText('Pianoscribe will open the download page so you can install the update manually.')
-            else:
-                mode_hint.setText('Automatic install is unavailable here. Pianoscribe will open the download page.')
-
-        auto_install_checkbox.toggled.connect(lambda _checked=False: _refresh_hint())
-        _refresh_hint()
-        layout.addWidget(mode_hint)
-
-        extra = str(details_text or '').strip()
-        if extra:
-            details_label = QLabel(extra, dialog)
-            details_label.setWordWrap(True)
-            details_label.setStyleSheet('font: 600 8pt "Segoe UI";')
-            layout.addWidget(details_label)
-
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setSpacing(8)
-        buttons.addStretch(1)
-        later_button = QPushButton('Not now', dialog)
-        continue_button = QPushButton('Update', dialog)
-        continue_button.setDefault(True)
-        buttons.addWidget(later_button)
-        buttons.addWidget(continue_button)
-        layout.addLayout(buttons)
-
-        later_button.clicked.connect(dialog.reject)
-        continue_button.clicked.connect(dialog.accept)
-
-        self._apply_update_checkbox_styles(dialog)
-        self._apply_dialog_cursors(dialog)
-        accepted = self._exec_dialog(dialog) == QDialog.Accepted
-        auto_install = bool(auto_install_checkbox.isEnabled() and auto_install_checkbox.isChecked())
-        return accepted, auto_install
-
-    def _ask_update_handoff(
-        self,
-        *,
-        version: str,
-        default_restart: bool = True,
-        requires_elevation: bool = False,
-    ) -> tuple[bool, bool]:
-        dialog = QDialog(self.window)
-        dialog.setModal(True)
-        dialog.setWindowTitle('Install update')
-        icon_obj = self.window.windowIcon()
-        if not icon_obj.isNull():
-            dialog.setWindowIcon(icon_obj)
-        self._apply_dialog_theme(dialog)
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
-
-        title = QLabel('Update is ready to install', dialog)
-        title.setStyleSheet('font: 700 9pt "Segoe UI";')
-        body = QLabel(
-            (
-                f'Pianoscribe v{str(version or "latest")} has been downloaded.\n\n'
-                'The installer will now take over.\n\n'
-                'Click Update to close Pianoscribe and begin installation.'
-            ),
-            dialog,
-        )
-        body.setWordWrap(True)
-        body.setStyleSheet('font: 600 8pt "Segoe UI";')
-        uac_hint = QLabel('Windows may ask for administrator permission to continue this update.', dialog)
-        uac_hint.setWordWrap(True)
-        uac_hint.setStyleSheet('font: 600 8pt "Segoe UI";')
-        uac_hint.setVisible(bool(requires_elevation))
-
-        restart_checkbox = QCheckBox('Restart Pianoscribe after update', dialog)
-        restart_checkbox.setChecked(bool(default_restart))
-
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setSpacing(8)
-        buttons.addStretch(1)
-        abort_button = QPushButton('Abort', dialog)
-        continue_button = QPushButton('Update', dialog)
-        continue_button.setDefault(True)
-        buttons.addWidget(abort_button)
-        buttons.addWidget(continue_button)
-
-        layout.addWidget(title)
-        layout.addWidget(body)
-        layout.addWidget(uac_hint)
-        layout.addWidget(restart_checkbox)
-        layout.addLayout(buttons)
-
-        abort_button.clicked.connect(dialog.reject)
-        continue_button.clicked.connect(dialog.accept)
-
-        self._apply_update_checkbox_styles(dialog)
-        self._apply_dialog_cursors(dialog)
-        accepted = self._exec_dialog(dialog) == QDialog.Accepted
-        restart = bool(restart_checkbox.isChecked())
-        return accepted, restart
+    def _ask_update_handoff(self, *, version: str, default_restart: bool = True, requires_elevation: bool = False) -> tuple[bool, bool]:
+        return ask_update_handoff(self.window, version=version, default_restart=default_restart, requires_elevation=requires_elevation)
 
     def _restore_app_cursor_state(self) -> None:
         self.window.restore_cursor_state_after_modal()
@@ -1183,39 +1042,17 @@ class AppController(QObject):
             self._restore_app_cursor_state()
 
     def _show_update_progress_dialog(self) -> None:
-        dialog = self._update_progress_dialog
-        if dialog is not None:
-            dialog.show()
-            dialog.raise_()
-            dialog.activateWindow()
-            return
-        dialog = QProgressDialog('Preparing update...', 'Cancel', 0, 100, self.window)
-        dialog.setWindowTitle('Updating Pianoscribe')
-        dialog.setWindowModality(Qt.ApplicationModal)
-        dialog.setMinimumDuration(0)
-        dialog.setAutoClose(False)
-        dialog.setAutoReset(False)
-        dialog.setValue(0)
-        self._apply_dialog_theme(dialog)
-        dialog.setStyleSheet(
-            dialog.styleSheet()
-            + 'QProgressBar { border: 1px solid #2a2a2a; border-radius: 4px; text-align: center; }'
-            + 'QProgressBar::chunk { background-color: #2fbf71; border-radius: 3px; }'
-        )
-        dialog.canceled.connect(self._on_update_progress_canceled)
+        dialog = get_update_dialog(self.window)
+        if not getattr(dialog, "_pianoscribe_cancel_connected", False):
+            dialog.canceled.connect(self._on_update_progress_canceled)
+            dialog._pianoscribe_cancel_connected = True
         self._update_progress_dialog = dialog
+        dialog.set_progress(0, "Preparing update...")
         dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
 
     def _update_update_progress_dialog(self, percent: float, text: str) -> None:
-        dialog = self._update_progress_dialog
-        if dialog is None:
-            return
-        value = max(0, min(100, int(round(float(percent)))))
-        dialog.setValue(value)
-        message = str(text or '').strip() or f'Updating... {value}%'
-        dialog.setLabelText(message)
+        if self._update_progress_dialog is not None:
+            self._update_progress_dialog.set_progress(percent, text)
 
     def _on_update_progress_canceled(self) -> None:
         self._update_update_progress_dialog(0, 'Canceling update...')
@@ -1229,21 +1066,18 @@ class AppController(QObject):
 
     def _close_update_progress_dialog(self) -> None:
         dialog = self._update_progress_dialog
-        if dialog is None:
-            return
         self._update_progress_dialog = None
-        try:
-            dialog.close()
-        finally:
-            dialog.deleteLater()
+        if dialog is not None:
+            dialog.hide()
 
     def _on_update_install_progress(self, percent: float, text: str) -> None:
-        message = str(text or '').strip() or f'Updating... {float(percent):.1f}%'
-        self.window.set_progress(percent, message)
-        self._update_update_progress_dialog(percent, message)
+        self._update_update_progress_dialog(percent, text)
 
     def _pick_audio_file(self) -> str:
-        selected, _ = QFileDialog.getOpenFileName(self.window, 'Choose audio file', '', SUPPORTED_AUDIO_FILTER)
+        try:
+            selected, _ = QFileDialog.getOpenFileName(self.window, 'Choose audio file', '', SUPPORTED_AUDIO_FILTER)
+        finally:
+            self._restore_app_cursor_state()
         return str(selected or '').strip()
 
     def _start_runtime_probe(self) -> None:
@@ -1531,6 +1365,10 @@ class AppController(QObject):
 
     def _continue_startup_prompts(self) -> None:
         if not self.window.isVisible():
+            return
+        completion = getattr(self.window, '_unified_update_dialog', None)
+        if completion is not None and completion.state == 'complete' and completion.isVisible():
+            QTimer.singleShot(100, self.window, self._continue_startup_prompts)
             return
         self._prompt_model_download_if_missing()
         if self.window.isVisible() and self.config.auto_check_updates:
@@ -2276,9 +2114,6 @@ class AppController(QObject):
             )
             self._try_restart_after_gpu_setup()
             return
-        if self._operation_conflict():
-            self._show_info('Update install blocked', 'Stop active operations before installing updates.')
-            return
         self._update_install_fallback_url = str(payload.get('url') or payload.get('download_url') or OFFICIAL_PAGE_URL)
         worker = UpdateInstallWorker(payload=dict(payload))
         thread = self._create_worker_thread(worker, defer_move=True)
@@ -2293,8 +2128,6 @@ class AppController(QObject):
         self.update_check_in_progress = True
         try:
             self._apply_controls_state()
-            self.window.set_console_text('Preparing update package...\nPlease wait...')
-            self.window.set_progress(0, 'Preparing update...')
             self._show_update_progress_dialog()
             thread.start()
             if not thread.isRunning():
@@ -2340,7 +2173,7 @@ class AppController(QObject):
         self._update_install_worker = None
         self.update_check_in_progress = self._update_worker is not None
         self._apply_controls_state()
-        if self._update_worker is None:
+        if self._update_worker is None and not self._update_installer_handoff_in_progress and (self._update_progress_dialog is None or self._update_progress_dialog.state != "failed"):
             self._close_update_progress_dialog()
         if self._update_worker is None:
             self._update_install_fallback_url = ''
@@ -2360,10 +2193,15 @@ class AppController(QObject):
         info = payload if isinstance(payload, dict) else {}
         version = str(info.get('version') or '')
         requires_elevation = bool(info.get('requires_elevation', False))
-        self._update_update_progress_dialog(99, 'Ready to hand off to installer. Waiting for your confirmation...')
         dialog = self._update_progress_dialog
+        worker = self._update_install_worker
+        if worker is None:
+            return
+        if dialog is None or dialog.choice == "cancel" or self.close_after_update_operation:
+            worker.stop()
+            return
         if dialog is not None:
-            dialog.setCancelButton(None)
+            dialog.set_cancel_enabled(False)
         continue_update, restart_after = self._ask_update_handoff(
             version=version,
             default_restart=True,
@@ -2403,10 +2241,7 @@ class AppController(QObject):
                 notes_text = '\n\nWhat\'s new:\n' + '\n'.join((f'- {line}' for line in notes[:8]))
             if requires_manual_update:
                 minimum_supported = str(payload.get('minimum_supported_version') or '1.0.0').strip() or '1.0.0'
-                notes_text += (
-                    '\n\nYour current version is below the minimum supported '
-                    f'auto-update baseline ({minimum_supported}).'
-                )
+                notes_text += "\n\nThis version needs a manual update. Download and run the latest installer."
             proceed, auto_install = self._ask_update_install_preference(
                 latest_version=latest,
                 details_text=notes_text,
@@ -2420,11 +2255,11 @@ class AppController(QObject):
             return
         if status == 'up_to_date':
             if manual:
-                self._show_info('Update check', 'You are already on the latest version.')
+                show_update_notice(self.window, 'You are up to date', 'You are using the latest version of Pianoscribe.')
             return
         if manual:
             message = str(payload.get('error', 'Unknown error') or 'Unknown error')
-            self._show_warning('Update check failed', f'Could not check for updates:\n{message}')
+            self._finish_update_install({'status': 'error', 'error': 'Could not check for updates.\n' + message})
 
     def _finish_update_install(self, payload: object) -> None:
         result = payload if isinstance(payload, dict) else {}
@@ -2433,39 +2268,29 @@ class AppController(QObject):
             self._close_update_progress_dialog()
             if self.close_after_update_operation:
                 return
-            self._show_info('Update canceled', 'Update was canceled before installation started.')
             return
         if status == 'aborted':
             self._close_update_progress_dialog()
-            self._show_info('Update canceled', 'Update was aborted. No installer was launched.')
             return
         if status == 'ready':
             self._update_installer_handoff_in_progress = True
             version = str(result.get('version') or '').strip() or 'latest'
-            if bool(result.get('restart_after_update', True)):
-                self.window.set_progress(100, f'Handing off to installer for v{version} (app will restart after update).')
-            else:
-                self.window.set_progress(100, f'Handing off to installer for v{version}...')
-            self.window.set_console_text('Installer handoff in progress...\nClosing Pianoscribe to continue update.')
-            QTimer.singleShot(250, self.window.close)
+            get_update_dialog(self.window).closing()
+            QTimer.singleShot(0, self.window.close)
             return
         self._close_update_progress_dialog()
         message = str(result.get('error', 'Unknown error') or 'Unknown error')
-        self._show_warning('Update install failed', f'Could not install update:\n{message}')
-        fallback_url = str(self._update_install_fallback_url or '').strip()
-        if not fallback_url:
-            return
-        answer = self._ask_question(
-            'Update install',
-            'Would you like to open the download page instead?',
-            default_button=QMessageBox.Yes,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        try:
-            webbrowser.open(fallback_url)
-        except Exception as exc:
-            self._show_warning('Update install', f'Could not open update page:\n{exc}')
+        choice = show_update_failure(self.window, message, retry=True)
+        if choice == "manual":
+            webbrowser.open(self._update_install_fallback_url or OFFICIAL_PAGE_URL)
+        elif choice == "retry":
+            QTimer.singleShot(0, self._retry_failed_update)
+
+    def _retry_failed_update(self) -> None:
+        if self._update_install_worker is not None or self._update_worker is not None:
+            QTimer.singleShot(100, self._retry_failed_update)
+        else:
+            self._trigger_update_check(manual=True)
 
     def _cancel_update_check(self) -> bool:
         for worker in (self._update_worker, self._update_install_worker):
@@ -2567,7 +2392,8 @@ class AppController(QObject):
             return False
         if self.update_check_in_progress:
             self.close_after_update_operation = True
-            self.window.set_console_text('Stopping update operation...\nPlease wait...')
+            if not self._update_installer_handoff_in_progress:
+                self.window.set_console_text('Stopping update operation...\nPlease wait...')
             if not self._cancel_update_check():
                 return False
             self.close_after_update_operation = False

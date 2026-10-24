@@ -59,7 +59,6 @@ class UpdateInstallWorker(WorkerBase):
                     stop_event=self._stop_event,
                     progress_callback=self.emit_progress,
                 )
-                self.emit_progress(99.0, 'Ready to hand off to installer. Waiting for your confirmation...')
                 with self._commit_lock:
                     if self._stop_event.is_set():
                         raise InterruptedError('Update operation stopped.')
